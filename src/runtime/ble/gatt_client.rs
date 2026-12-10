@@ -145,6 +145,13 @@ impl BleConnectPacing {
                 attempts: 3,
                 first_backoff: std::time::Duration::from_secs(1),
             }
+        } else if cfg!(target_os = "linux") {
+            Self {
+                pre_connect_delay: std::time::Duration::from_millis(300),
+                connect_timeout: std::time::Duration::from_secs(15),
+                attempts: 1,
+                first_backoff: std::time::Duration::from_secs(1),
+            }
         } else {
             Self {
                 pre_connect_delay: std::time::Duration::ZERO,
@@ -166,7 +173,27 @@ impl BleConnectPacing {
 /// （2026-11-16 Windows 实测：超时后第 2、3 次尝试全部再超时，还加重 WinRT 楔死）。
 /// 据此提前结束本轮、交回 hotplug 换全新会话对象再试。
 fn is_connect_stage_timeout(error: &anyhow::Error) -> bool {
-    error.to_string().starts_with("BLE connect 超时")
+    let msg = error.to_string();
+    msg.starts_with("BLE connect 超时")
+        || msg
+            .to_ascii_lowercase()
+            .contains("service discovery timed out")
+}
+
+fn is_disconnected_write_error(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("not connected")
+}
+
+fn should_accept_scanned_peripheral(
+    is_linux: bool,
+    has_rssi: bool,
+    round: usize,
+    total_rounds: usize,
+) -> bool {
+    if !is_linux {
+        return true;
+    }
+    has_rssi || round + 1 >= total_rounds
 }
 
 async fn connect_with_pacing<C, CF, D, DF>(
@@ -464,6 +491,22 @@ impl VendorGattClient {
                         props.advertisement_name.as_deref(),
                         target.as_deref(),
                     ) {
+                        if !should_accept_scanned_peripheral(
+                            cfg!(target_os = "linux"),
+                            props.rssi.is_some(),
+                            round,
+                            total_rounds,
+                        ) {
+                            log::debug!(
+                                target: "gatt",
+                                "跳过无 RSSI 的 BlueZ 缓存设备 {} ({})，等待活跃广播轮次 {}/{}",
+                                name,
+                                p.id(),
+                                round + 1,
+                                total_rounds
+                            );
+                            continue;
+                        }
                         log::info!(target: "gatt", "发现 Vendor GATT 设备: {} ({})", name, p.id());
                         if let Err(e) = adapter.stop_scan().await {
                             log::warn!(target: "gatt", "stop_scan 失败(可能仍占用适配器): {}", e);
@@ -673,7 +716,27 @@ impl VendorGattClient {
         .await
         {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(anyhow::anyhow!("GATT 写入失败: {}", e)),
+            Ok(Err(e)) => {
+                let err_msg = e.to_string();
+                if is_disconnected_write_error(&err_msg)
+                    && abort_wedged_session_on_write_timeout(
+                        epoch,
+                        &self.connection_epoch,
+                        &self.running,
+                        &self.pending_responses,
+                        &self.connection_closed,
+                    )
+                {
+                    log::warn!(
+                        target: "gatt",
+                        "[GATT:{seq}] CMD=0x{:02X} 写入报告连接已断开({err_msg})，立即结束会话触发重连",
+                        cmd_data.first().copied().unwrap_or(0)
+                    );
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), p.disconnect())
+                        .await;
+                }
+                Err(anyhow::anyhow!("GATT 写入失败: {err_msg}"))
+            }
             Err(_) => {
                 if write_type == WriteType::WithResponse
                     && abort_wedged_session_on_write_timeout(
@@ -1963,5 +2026,22 @@ mod tests {
             session.running.load(Ordering::SeqCst),
             "新会话的 running=true 不得被并发旧超时覆盖"
         );
+    }
+
+    #[test]
+    fn linux_bluez_connect_timeout_and_write_disconnect_helpers_work() {
+        assert!(is_connect_stage_timeout(&anyhow::anyhow!(
+            "Vendor GATT 连接失败: Service discovery timed out"
+        )));
+        assert!(is_disconnected_write_error("Not connected"));
+        assert!(is_disconnected_write_error("GATT 写入失败: Not connected"));
+        assert!(!is_disconnected_write_error(
+            "Operation failed with ATT error: 0x0e"
+        ));
+
+        assert!(!should_accept_scanned_peripheral(true, false, 0, 7));
+        assert!(should_accept_scanned_peripheral(true, true, 0, 7));
+        assert!(should_accept_scanned_peripheral(true, false, 6, 7));
+        assert!(should_accept_scanned_peripheral(false, false, 0, 7));
     }
 }

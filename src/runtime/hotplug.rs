@@ -51,7 +51,20 @@ pub(crate) const PERMISSION_SELF_HEAL_RETRIES: usize = 240;
 /// macOS IOHID 的「未授权」失败特征：`IOHIDDeviceSetReport failed: (0xE00002E2)
 /// (iokit/common) not permitted`（hidapi 把 IOKit 错误文本原样带出）。
 pub(crate) fn is_permission_denial(detail: &str) -> bool {
-    detail.contains("not permitted") || detail.contains("0xE00002E2")
+    let lowered = detail.to_ascii_lowercase();
+    lowered.contains("not permitted")
+        || lowered.contains("0xe00002e2")
+        || lowered.contains("permission denied")
+        || lowered.contains("eacces")
+}
+
+#[cfg(feature = "usb")]
+pub(crate) fn usb_connect_failure_backoff(detail: &str) -> Duration {
+    if is_permission_denial(detail) {
+        Duration::from_secs(5)
+    } else {
+        Duration::ZERO
+    }
 }
 
 // ============ CFRunLoop 辅助（macOS hidapi 兼容） ============
@@ -511,10 +524,10 @@ fn ble_post_failure_retry_delay(has_target: bool, consecutive_failures: u32) -> 
 /// （2026-11-16 Windows 1.0.11 现场回归：首连 3.5s 快败 → 之后 5 分钟全部 20s 挂死）。
 /// 先等过定向窗口再首连；非 Windows 保持立即回连（macOS 已验证行为，宽限为 0）。
 #[cfg(feature = "ble")]
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 const BLE_RECONNECT_GRACE_AFTER_USB: Duration = Duration::from_secs(3);
 #[cfg(feature = "ble")]
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 const BLE_RECONNECT_GRACE_AFTER_USB: Duration = Duration::ZERO;
 
 /// 宽限判定（纯函数便于测试）：`ended_at` 为最近一次 USB 会话结束时刻。
@@ -884,11 +897,18 @@ impl HotplugManager {
     /// 枚举（复用 [`Self::check_usb_preemption`]，不碰音频），把 USB 识别压回秒级。
     /// 仅 Windows 需要：macOS 的 CoreBluetooth 路径没有这个阻塞形态，且所有
     /// HID 操作必须留在专用 RunLoop 线程，保持原行为。
-    #[cfg(all(feature = "ble", feature = "usb", target_os = "windows"))]
+    #[cfg(all(
+        feature = "ble",
+        feature = "usb",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     fn usb_preempting_now() -> bool {
         matches!(Self::check_usb_preemption(), BlePreemptionCheck::Preempt)
     }
-    #[cfg(all(feature = "ble", not(all(feature = "usb", target_os = "windows"))))]
+    #[cfg(all(
+        feature = "ble",
+        not(all(feature = "usb", any(target_os = "windows", target_os = "linux")))
+    ))]
     fn usb_preempting_now() -> bool {
         false
     }
@@ -1014,9 +1034,14 @@ impl HotplugManager {
         let mut monitor = match self.connect_device_hid().await {
             Ok((m, _, _)) => m,
             Err(e) => {
-                log::warn!(target: "hid", "USB 连接失败: {}", e);
-                self.emit_error(format!("USB 连接失败: {e}"), true);
+                let detail = e.to_string();
+                log::warn!(target: "hid", "USB 连接失败: {}", detail);
+                self.emit_error(format!("USB 连接失败: {detail}"), true);
                 self.notify_disconnected(DisconnectReason::DeviceGone);
+                let backoff = usb_connect_failure_backoff(&detail);
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff).await;
+                }
                 return;
             }
         };
@@ -1565,6 +1590,20 @@ mod tests {
         assert!(is_permission_denial(
             "hidapi error: IOHIDDeviceOpen failed: (0xE00002E2) not permitted"
         ));
+        assert!(is_permission_denial(
+            "Failed to open a device with path '/dev/hidraw4': Permission denied"
+        ));
+        assert!(is_permission_denial("open /dev/hidraw4 failed: EACCES"));
+        assert_eq!(
+            usb_connect_failure_backoff(
+                "Failed to open a device with path '/dev/hidraw4': Permission denied"
+            ),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            usb_connect_failure_backoff("hid_read_timeout: error waiting for more data"),
+            Duration::ZERO
+        );
         // 非权限类瞬时失败（超时 / 设备消失 / 协议错）不进入补跑。
         assert!(!is_permission_denial(
             "hid_read_timeout: error waiting for more data"
