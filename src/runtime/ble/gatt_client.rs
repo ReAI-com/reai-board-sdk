@@ -1379,7 +1379,7 @@ mod name_and_pacing_tests {
     }
 
     #[test]
-    fn non_windows_pacing_keeps_the_previous_behaviour() {
+    fn pacing_matches_platform_semantics() {
         let pacing = BleConnectPacing::current();
         if cfg!(target_os = "windows") {
             assert_eq!(pacing.attempts, 3);
@@ -1387,6 +1387,13 @@ mod name_and_pacing_tests {
                 pacing.pre_connect_delay,
                 std::time::Duration::from_millis(500)
             );
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(pacing.attempts, 1);
+            assert_eq!(
+                pacing.pre_connect_delay,
+                std::time::Duration::from_millis(300)
+            );
+            assert_eq!(pacing.connect_timeout, std::time::Duration::from_secs(15));
         } else {
             assert_eq!(pacing.attempts, 1);
             assert!(pacing.pre_connect_delay.is_zero());
